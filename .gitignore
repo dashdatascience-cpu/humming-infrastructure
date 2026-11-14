@@ -23,3 +23,7 @@ crash.log
 .idea/
 .vscode/
 *.swp
+
+# Python bytecode
+__pycache__/
+*.py[cod]

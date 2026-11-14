@@ -8,6 +8,13 @@ pipeline {
         timestamps()
     }
 
+    parameters {
+        choice(name: 'DEPLOY_MODE', choices: ['TRAEFIK', 'ENV_SYNC_ONLY', 'LEGACY_CLEANUP'],
+               description: 'TRAEFIK deploys routes, ENV_SYNC_ONLY syncs JSON environments, LEGACY_CLEANUP removes safe legacy resources.')
+        choice(name: 'ENV_SERVICE', choices: ['auth', 'catalog', 'ingestion', 'playback', 'library', 'all'],
+               description: 'Service to sync in humming-dev; all explicitly selects all five services.')
+    }
+
     stages {
         stage('Checkout') {
             steps {
@@ -28,7 +35,8 @@ pipeline {
                         apt-get install -y \
                           kubectl \
                           google-cloud-cli-gke-gcloud-auth-plugin \
-                          jq
+                          jq \
+                          python3
 
                         echo "Connecting to Humming GKE cluster..."
                         gcloud container clusters get-credentials \
@@ -44,6 +52,7 @@ pipeline {
         }
 
         stage('Validate Configuration') {
+            when { expression { params.DEPLOY_MODE == 'TRAEFIK' } }
             steps {
                 container('gcloud') {
                     sh '''
@@ -74,7 +83,21 @@ pipeline {
             }
         }
 
+        stage('Validate Environment Files') {
+            when { expression { params.DEPLOY_MODE == 'ENV_SYNC_ONLY' } }
+            steps {
+                container('gcloud') {
+                    sh '''
+                        set +x
+                        set -eu
+                        python3 scripts/sync_service_env.py validate --service "$ENV_SERVICE"
+                    '''
+                }
+            }
+        }
+
         stage('Approve Deployment') {
+            when { expression { params.DEPLOY_MODE == 'TRAEFIK' } }
             steps {
                 input message: 'Deploy Humming Traefik routes to GKE?',
                       ok: 'Deploy'
@@ -82,6 +105,7 @@ pipeline {
         }
 
         stage('Deploy Traefik Routes') {
+            when { expression { params.DEPLOY_MODE == 'TRAEFIK' } }
             steps {
                 container('gcloud') {
                     sh '''
@@ -103,11 +127,40 @@ pipeline {
         }
 
         stage('Verify Deployment') {
+            when { expression { params.DEPLOY_MODE == 'TRAEFIK' } }
             steps {
                 container('gcloud') {
                     sh '''
                         kubectl get ingressroutes,middlewares \
                           -n jenkins
+                    '''
+                }
+            }
+        }
+
+        stage('Manage Service Environments') {
+            when { expression { params.DEPLOY_MODE == 'ENV_SYNC_ONLY' } }
+            steps {
+                container('gcloud') {
+                    sh '''
+                        set +x
+                        set -eu
+                        python3 scripts/sync_service_env.py sync --service "$ENV_SERVICE"
+                    '''
+                }
+            }
+        }
+
+        stage('Cleanup Legacy Environments') {
+            when { expression { params.DEPLOY_MODE == 'LEGACY_CLEANUP' } }
+            steps {
+                input message: 'Verify all five JSON environment migrations and healthy rollouts, then inspect and clean named legacy resources?',
+                      ok: 'Run guarded cleanup'
+                container('gcloud') {
+                    sh '''
+                        set +x
+                        set -eu
+                        python3 scripts/cleanup_legacy_env.py
                     '''
                 }
             }

@@ -1,0 +1,59 @@
+# Operator-applied, additive permission grant for the existing Jenkins identity.
+# Grants for JSON environment sync and the guarded legacy cleanup stage.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: jenkins-service-environments
+  namespace: humming-dev
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames:
+      - humming-auth-env
+      - humming-catalog-env
+      - humming-ingestion-env
+      - humming-playback-env
+      - humming-library-env
+    verbs: ["get", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    resourceNames:
+      - humming-auth-service
+      - humming-catalog-service
+      - humming-ingestion-service
+      - humming-playback-service
+      - humming-library-service
+    verbs: ["get", "list", "watch", "patch"]
+  # Read workload templates and Pods to find every remaining reference before cleanup.
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets", "replicasets"]
+    verbs: ["list"]
+  - apiGroups: [""]
+    resources: ["pods", "replicationcontrollers"]
+    verbs: ["list"]
+  - apiGroups: ["batch"]
+    resources: ["jobs", "cronjobs"]
+    verbs: ["list"]
+  # The cleanup script can touch only these exact legacy resources.
+  - apiGroups: [""]
+    resources: ["configmaps"]
+    resourceNames: ["humming-auth-service-config"]
+    verbs: ["get", "delete"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["humming-auth-db", "humming-auth-runtime-secrets"]
+    verbs: ["get", "delete"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: jenkins-service-environments
+  namespace: humming-dev
+subjects:
+  - kind: ServiceAccount
+    name: jenkins-gcp-agent
+    namespace: jenkins
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: jenkins-service-environments
