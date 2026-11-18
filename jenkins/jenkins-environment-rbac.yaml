@@ -6,6 +6,11 @@ metadata:
   name: jenkins-service-environments
   namespace: humming-dev
 rules:
+  # Kubernetes RBAC cannot constrain create by resourceNames. This permission
+  # is limited to the humming-dev namespace; all other access remains named.
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
   - apiGroups: [""]
     resources: ["secrets"]
     resourceNames:

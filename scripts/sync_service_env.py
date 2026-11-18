@@ -132,6 +132,11 @@ class Client:
                          payload=json.dumps(patch).encode())
         return True
 
+    def verify_secret(self, name, expected):
+        actual = self.get("secret", name)
+        if actual is None or decode(actual) != expected:
+            raise SafeError(f"{name}: Kubernetes Secret verification failed; expected environment keys are missing or differ")
+
     def patch_deployment(self, deployment, values):
         template = copy.deepcopy(deployment["spec"]["template"])
         template.setdefault("metadata", {}).setdefault("annotations", {})[ANNOTATION] = digest(values)
@@ -162,6 +167,28 @@ def managed(app, secret_name):
                     for item in app.get("env", [])))
 
 
+def legacy_auth_environment(app):
+    refs = app.get("envFrom", [])
+    expected_refs = [
+        {"configMapRef": {"name": "humming-auth-service-config"}},
+        {"secretRef": {"name": "humming-auth-runtime-secrets"}},
+    ]
+    if len(refs) != 2 or {json.dumps(ref, sort_keys=True) for ref in refs} != {
+            json.dumps(ref, sort_keys=True) for ref in expected_refs}:
+        return False
+    expected_database_url = {
+        "name": "DATABASE_URL",
+        "valueFrom": {"secretKeyRef": {"name": "humming-auth-db", "key": "DATABASE_URL"}},
+    }
+    return app.get("env", []) in ([], [expected_database_url])
+
+
+def migrate_auth_environment(deployment):
+    _, app = application({"spec": {"template": deployment["spec"]["template"]}})
+    app["envFrom"] = [{"secretRef": {"name": "humming-auth-env"}}]
+    app.pop("env", None)
+
+
 def execute(client, mode, services, directory):
     # All config validation and ALL secret resolution precede Kubernetes mutation.
     configs = {service: load_config(directory / f"{service}.json") for service in services}
@@ -175,13 +202,21 @@ def execute(client, mode, services, directory):
     for service in services:
         name, secret_name = f"humming-{service}-service", f"humming-{service}-env"
         deployment = client.get("deployment", name)
+        if service == "auth" and deployment is None:
+            raise SafeError(f"{name}: initial migration incomplete; deploy the Auth workload in {NAMESPACE} before environment sync")
         old = client.get("secret", secret_name)
         values = resolved[service]
+        migrate_auth = False
         if deployment is not None:
             _, app = application(deployment)
             if not managed(app, secret_name):
-                raise SafeError(f"{name}: Deployment must reference {secret_name} before JSON sync")
-            dynamic = app.get("env", [])
+                if service == "auth" and legacy_auth_environment(app):
+                    migrate_auth = True
+                    dynamic = []
+                else:
+                    raise SafeError(f"{name}: initial migration incomplete; expected {secret_name} or the known legacy Auth configuration; review the Deployment before sync")
+            else:
+                dynamic = app.get("env", [])
         else:
             dynamic = []
         if dynamic and set(values) & {item["name"] for item in dynamic}:
@@ -190,15 +225,18 @@ def execute(client, mode, services, directory):
             raise SafeError(f"{secret_name}: immutable Secret cannot be updated")
         if sum(len(key.encode()) + len(value.encode()) for key, value in values.items()) > 1000000:
             raise SafeError(f"{name}: environment exceeds Kubernetes Secret size limit")
-        plans.append((name, secret_name, deployment, old, values))
-    for name, secret_name, deployment, old, values in plans:
+        plans.append((name, secret_name, deployment, old, values, migrate_auth))
+    for name, secret_name, deployment, old, values, migrate_auth in plans:
         changed = client.write_secret(secret_name, old, values)
-        print(f"{secret_name}: {'updated' if changed else 'unchanged'}")
+        client.verify_secret(secret_name, values)
+        print(f"{secret_name}: {'updated' if changed else 'unchanged'}; verified {len(values)} environment keys")
         if deployment is None:
             print(f"{name}: Secret prepared; application deployment PENDING (no restart)")
             continue
         annotation = deployment["spec"]["template"].get("metadata", {}).get("annotations", {}).get(ANNOTATION)
-        if annotation != digest(values):
+        if migrate_auth or annotation != digest(values):
+            if migrate_auth:
+                migrate_auth_environment(deployment)
             client.patch_deployment(deployment, values)
             print(f"{name}: rollout requested")
         # Always check even a no-op: last attempt may have failed after writing the

@@ -9,8 +9,8 @@ pipeline {
     }
 
     parameters {
-        choice(name: 'DEPLOY_MODE', choices: ['TRAEFIK', 'ENV_SYNC_ONLY', 'LEGACY_CLEANUP'],
-               description: 'TRAEFIK deploys routes, ENV_SYNC_ONLY syncs JSON environments, LEGACY_CLEANUP removes safe legacy resources.')
+        choice(name: 'DEPLOY_MODE', choices: ['ENV_SYNC_ONLY', 'TRAEFIK', 'LEGACY_CLEANUP'],
+               description: 'ENV_SYNC_ONLY syncs JSON environments (default); TRAEFIK deploys routes; LEGACY_CLEANUP removes safe legacy resources.')
         choice(name: 'ENV_SERVICE', choices: ['auth', 'catalog', 'ingestion', 'playback', 'library', 'all'],
                description: 'Service to sync in humming-dev; all explicitly selects all five services.')
     }

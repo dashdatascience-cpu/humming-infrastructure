@@ -49,19 +49,14 @@ python3 scripts/sync_service_env.py validate --service auth
 ```
 
 `validate` checks syntax and shape only. Secret Manager access and Kubernetes
-permissions are checked by Jenkins. The files initially contain `{}` and must
-be completed with the application's actual settings before syncing.
+permissions are checked by Jenkins. Empty environment files are rejected and
+must be completed with the application's actual settings before syncing.
 
-Before the first sync, an operator must precreate the five Opaque Secrets because
-the Jenkins Role intentionally has no Secret `create` permission:
-
-```sh
-kubectl -n humming-dev create secret generic humming-auth-env
-kubectl -n humming-dev create secret generic humming-catalog-env
-kubectl -n humming-dev create secret generic humming-ingestion-env
-kubectl -n humming-dev create secret generic humming-playback-env
-kubectl -n humming-dev create secret generic humming-library-env
-```
+Before the first sync, apply `jenkins/jenkins-environment-rbac.yaml` so the
+Jenkins identity can create the managed Secrets. Kubernetes RBAC cannot limit
+the `create` verb with `resourceNames`; the added permission is therefore
+namespace-scoped to `humming-dev`. Existing get/patch and cleanup access remains
+restricted to the named resources in that Role.
 
 ## Secret Manager
 
@@ -77,19 +72,35 @@ the existing trusted Jenkins agent and do not enable external debug tracing.
 
 ## Routine Jenkins sync
 
-Select `DEPLOY_MODE=ENV_SYNC_ONLY`, then choose a service or the explicit `all`
-option. The pipeline validates every selected JSON file and resolves every
+Select `DEPLOY_MODE=ENV_SYNC_ONLY` and `ENV_SERVICE=auth` (the Jenkins defaults).
+The pipeline validates `kubernetes/environments/auth.json` and resolves every
 selected Secret Manager reference before its first Kubernetes write. Each
 Secret's complete data map is reconciled; unrelated metadata is preserved.
-Only changed values update the Deployment's
+After creating or updating the Secret, Jenkins reads it back and verifies the
+complete expected key/value map without printing values. Only changed values
+update the Deployment's
 `humming.io/environment-sha256` pod-template annotation and trigger a rollout.
 No-op syncs still verify rollout health. A failed rollout is reported as
 pending, never as success.
 
-If a service has no Deployment in this repository, the sync prepares its Secret
-and reports that application deployment is pending. Its application owner must
-ensure its `app` container references the matching `humming-<service>-env`
-Secret before deploying.
+The `ENV_SYNC_ONLY` choice is first so it is Jenkins' default; a Traefik-only
+build does not process service environments. Auth sync accepts either the
+managed `humming-auth-env` reference or the known legacy configuration
+(`humming-auth-service-config`, `humming-auth-runtime-secrets`, and the optional
+explicit `DATABASE_URL` reference to `humming-auth-db`). For that legacy
+configuration, Jenkins creates and verifies `humming-auth-env` first, then
+patches the app container to use it and removes the explicit override so the
+JSON-managed `DATABASE_URL` takes effect. It preserves all three legacy
+resources. Unexpected or incomplete wiring fails before mutation with an
+actionable setup error. Do not select `LEGACY_CLEANUP` while recovering Auth;
+that is a separate, explicitly confirmed migration cleanup.
+
+If a non-Auth service has no Deployment in this repository, the sync prepares
+its Secret and reports that application deployment is pending. Its application
+owner must ensure its `app` container references the matching
+`humming-<service>-env` Secret before deploying. Auth must already have its
+Deployment so Jenkins can verify the rollout; a missing Auth Deployment fails
+the sync as incomplete setup.
 
 ## Guarded legacy cleanup
 
@@ -124,7 +135,8 @@ workload references. The cleanup stage must be run only after successful JSON
 migration and healthy rollout verification; local tests do not contact or
 delete live Kubernetes resources.
 
-The Jenkins Role in `jenkins/jenkins-environment-rbac.yaml` grants named access
-to the five new environment Secrets and named delete access only to the
-allowlisted legacy resources. Its namespace-scoped workload list permissions
-are used solely for reference checks.
+The Jenkins Role in `jenkins/jenkins-environment-rbac.yaml` grants
+namespace-scoped Secret creation, named get/patch access to the five new
+environment Secrets, and named delete access only to the allowlisted legacy
+resources. Its namespace-scoped workload list permissions are used solely for
+reference checks.

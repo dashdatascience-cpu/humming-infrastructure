@@ -34,6 +34,7 @@ class FakeClient(sync.Client):
         self.calls = []
         self.mutations = []
         self.fail_rollout = False
+        self.corrupt_created_secret = False
 
     def run(self, args, payload=None):
         self.calls.append((args, payload))
@@ -55,6 +56,8 @@ class FakeClient(sync.Client):
         if args[0] == "create":
             body["metadata"]["resourceVersion"] = "1"
             self.resources[("secret", body["metadata"]["name"])] = body
+            if self.corrupt_created_secret:
+                body["data"] = {}
         elif args[0] == "patch":
             obj = self.resources[(args[1], args[2])]
             assert body[0]["value"] == obj["metadata"]["resourceVersion"]
@@ -97,6 +100,11 @@ class EnvironmentTests(unittest.TestCase):
                     self.execute()
                 self.assertEqual(self.client.calls, [])
 
+    def test_missing_selected_environment_file_fails(self):
+        with self.assertRaisesRegex(sync.SafeError, "cannot read valid JSON"):
+            self.execute()
+        self.assertEqual(self.client.mutations, [])
+
     def test_all_validation_and_resolution_precedes_mutations(self):
         self.config({"A": "value"})
         self.config({"B": {"secretManager": {"secret": "missing", "version": "latest"}}}, "catalog")
@@ -125,6 +133,66 @@ class EnvironmentTests(unittest.TestCase):
             self.assertNotIn(value, " ".join(argv))
         self.assertIn("--out-file=-", self.client.calls[0][0])
 
+    def test_secret_is_read_back_before_deployment_change_and_preserves_legacy_resources(self):
+        self.config({
+            "A": "expected",
+            "DATABASE_URL": {"secretManager": {"secret": "auth-database", "version": "latest"}},
+        })
+        self.client.secret_versions["auth-database"] = b"resolved-database-url"
+        app = self.client.resources[("deployment", "humming-auth-service")]["spec"]["template"]["spec"]["containers"][0]
+        app["envFrom"] = [
+            {"configMapRef": {"name": "humming-auth-service-config"}},
+            {"secretRef": {"name": "humming-auth-runtime-secrets"}},
+        ]
+        app["env"] = [{
+            "name": "DATABASE_URL",
+            "valueFrom": {"secretKeyRef": {"name": "humming-auth-db", "key": "DATABASE_URL"}},
+        }]
+        preserved = {
+            ("configmap", "humming-auth-service-config"): {"data": {"KEEP": "yes"}},
+            ("secret", "humming-auth-runtime-secrets"): secret({"KEEP": "yes"}),
+            ("secret", "humming-auth-db"): secret({"DATABASE_URL": "keep"}),
+        }
+        self.client.resources.update(copy.deepcopy(preserved))
+
+        self.execute()
+
+        create_index = next(i for i, (args, _) in enumerate(self.client.calls)
+                            if args[0] == "kubectl" and args[3] == "create")
+        verify_index = next(i for i, (args, _) in enumerate(self.client.calls)
+                            if i > create_index and args[0] == "kubectl"
+                            and args[3:6] == ["get", "secret", "humming-auth-env"])
+        deployment_patch_index = next(i for i, (args, _) in enumerate(self.client.calls)
+                                      if args[0] == "kubectl" and args[3:5] == ["patch", "deployment"])
+        self.assertLess(create_index, verify_index)
+        self.assertLess(verify_index, deployment_patch_index)
+        auth_environment = self.client.resources[("deployment", "humming-auth-service")]["spec"]["template"]["spec"]["containers"][0]
+        self.assertEqual(auth_environment["envFrom"], [{"secretRef": {"name": "humming-auth-env"}}])
+        self.assertNotIn("env", auth_environment)
+        self.assertEqual(sync.decode(self.client.resources[("secret", "humming-auth-env")])["DATABASE_URL"],
+                         "resolved-database-url")
+        for resource, value in preserved.items():
+            self.assertEqual(self.client.resources[resource], value)
+
+    def test_unknown_auth_environment_fails_without_changes(self):
+        self.config({"A": "expected"})
+        app = self.client.resources[("deployment", "humming-auth-service")]["spec"]["template"]["spec"]["containers"][0]
+        app["envFrom"] = [{"configMapRef": {"name": "unexpected-config"}}]
+
+        with self.assertRaisesRegex(sync.SafeError, "initial migration incomplete"):
+            self.execute()
+
+        self.assertEqual(self.client.mutations, [])
+
+    def test_secret_verification_failure_stops_before_deployment_change(self):
+        self.config({"A": "expected"})
+        self.client.corrupt_created_secret = True
+
+        with self.assertRaisesRegex(sync.SafeError, "Secret verification failed"):
+            self.execute()
+
+        self.assertEqual([args[0] for args, _ in self.client.mutations], ["create"])
+
     def test_noop_order_version_and_service_isolation(self):
         self.config({"B": "b", "A": {"secretManager": {"secret": "one", "version": "latest"}}})
         self.client.secret_versions["one"] = b"a"
@@ -146,7 +214,7 @@ class EnvironmentTests(unittest.TestCase):
             {"configMapRef": {"name": "old-settings"}}
         ]
         self.client.resources[("deployment", "humming-catalog-service")] = dep
-        with self.assertRaisesRegex(sync.SafeError, "must reference"):
+        with self.assertRaisesRegex(sync.SafeError, "initial migration incomplete"):
             self.execute(services=("auth", "catalog"))
         self.assertEqual(self.client.mutations, [])
 
@@ -175,6 +243,15 @@ class EnvironmentTests(unittest.TestCase):
         self.assertIn("application deployment PENDING", self.output.getvalue())
         self.assertNotIn("rollout verified", self.output.getvalue())
         self.assertEqual(len(self.client.mutations), 1)
+
+    def test_missing_auth_deployment_fails_initial_migration(self):
+        self.config({"A": "value"})
+        self.client.resources.pop(("deployment", "humming-auth-service"))
+
+        with self.assertRaisesRegex(sync.SafeError, "initial migration incomplete"):
+            self.execute()
+
+        self.assertEqual(self.client.mutations, [])
 
     def test_changed_environment_one_new_rollout(self):
         self.config({"A": "old"})
