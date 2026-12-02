@@ -92,7 +92,7 @@ pipeline {
                     sh '''
                         set +x
                         set -eu
-                        python3 scripts/sync_service_env.py validate --service "$ENV_SERVICE"
+                        python3 -u scripts/sync_service_env.py validate --service "$ENV_SERVICE"
                     '''
                 }
             }
@@ -150,7 +150,7 @@ pipeline {
                         # Use kubectl's in-cluster credentials from this agent pod.
                         unset KUBERNETES_MASTER
                         export KUBECONFIG=/dev/null
-                        python3 scripts/sync_service_env.py preflight --service "$ENV_SERVICE"
+                        python3 -u scripts/sync_service_env.py preflight --service "$ENV_SERVICE"
                     '''
                 }
             }
@@ -165,7 +165,7 @@ pipeline {
                         set -eu
                         unset KUBERNETES_MASTER
                         export KUBECONFIG=/dev/null
-                        python3 scripts/sync_service_env.py sync --service "$ENV_SERVICE"
+                        python3 -u scripts/sync_service_env.py sync --service "$ENV_SERVICE"
                     '''
                 }
             }
@@ -180,7 +180,7 @@ pipeline {
                     sh '''
                         set +x
                         set -eu
-                        python3 scripts/cleanup_legacy_env.py
+                        python3 -u scripts/cleanup_legacy_env.py
                     '''
                 }
             }

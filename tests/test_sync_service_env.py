@@ -1,3 +1,4 @@
+import base64
 import contextlib
 import copy
 import importlib.util
@@ -12,6 +13,20 @@ from unittest.mock import patch
 SPEC = importlib.util.spec_from_file_location("sync", Path(__file__).resolve().parents[1] / "scripts/sync_service_env.py")
 sync = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(sync)
+DATABASE_URL = "postgresql://test-user:dummy%40password@db.example.test:5432/auth"
+AUTH_CREDENTIALS = {
+    "JWT_PRIVATE_KEY": "test-private\n\n",
+    "JWT_PUBLIC_KEYS": '{"keys":["test-public"]}\n',
+    "VERIFICATION_SECRET": "verification-secret-for-testing-only",
+}
+
+
+def auth_values(values):
+    return {"DATABASE_URL": DATABASE_URL, **AUTH_CREDENTIALS, **values}
+
+
+def gcloud_payload(value):
+    return base64.urlsafe_b64encode(value) + b"\n"
 
 
 def deployment(service="auth"):
@@ -95,7 +110,9 @@ class EnvironmentTests(unittest.TestCase):
         self.client.resources[("deployment", "humming-auth-service")] = deployment()
         self.output = io.StringIO()
 
-    def config(self, value, service="auth"):
+    def config(self, value, service="auth", *, auth_defaults=True):
+        if service == "auth" and auth_defaults:
+            value = auth_values(value)
         (self.directory / f"{service}.json").write_text(json.dumps(value))
 
     def execute(self, mode="sync", services=("auth",)):
@@ -133,27 +150,127 @@ class EnvironmentTests(unittest.TestCase):
             self.execute(services=("auth", "catalog"))
         self.assertEqual(self.client.calls, [])
 
+    def test_empty_secret_manager_stdout_or_payload_fails_before_kubernetes(self):
+        ref = {"secretManager": {"secret": "auth-database", "version": "latest"}}
+        self.config({"DATABASE_URL": ref})
+        for stdout in (b"", b" \r\n\t", gcloud_payload(b" \r\n\t"), gcloud_payload("\u2003".encode())):
+            with self.subTest(stdout=stdout):
+                self.client.calls.clear()
+                self.client.secret_versions["auth-database"] = stdout
+                with self.assertRaisesRegex(sync.SafeError, "empty or whitespace-only value for DATABASE_URL"):
+                    self.execute()
+                self.assertEqual([args[0] for args, _ in self.client.calls], ["gcloud"])
+                self.assertEqual(self.client.mutations, [])
+
+    def test_invalid_resolved_database_urls_prevent_all_selected_mutations(self):
+        self.config({"A": "value"}, "catalog")
+        ref = {"secretManager": {"secret": "auth-database", "version": "latest"}}
+        self.config({"DATABASE_URL": ref})
+        for value in ("https://db.example.test/auth", "postgresql:///auth", "postgres://db.example.test:65536/auth",
+                      "postgresql://user:dummy%zz@db.example.test/auth", f"{DATABASE_URL}\n"):
+            with self.subTest(value=value):
+                self.client.secret_versions["auth-database"] = gcloud_payload(value.encode())
+                with self.assertRaisesRegex(sync.SafeError, "^auth: DATABASE_URL must be a non-empty PostgreSQL connection URL$"):
+                    self.execute(services=("catalog", "auth"))
+                self.assertEqual(self.client.mutations, [])
+
+    def test_auth_requires_database_and_brevo_credentials_before_writes(self):
+        for overrides, omitted, expected in (({}, "DATABASE_URL", "DATABASE_URL"),
+                                              ({"EMAIL_MODE": "brevo"}, "", "BREVO_API_KEY"),
+                                              ({"EMAIL_MODE": "brevo", "BREVO_API_KEY": " \t"}, "", "BREVO_API_KEY")):
+            with self.subTest(expected=expected, omitted=omitted):
+                values = auth_values(overrides)
+                values.pop(omitted, None)
+                self.config(values, auth_defaults=False)
+                with self.assertRaisesRegex(sync.SafeError, expected):
+                    self.execute()
+                self.assertEqual(self.client.mutations, [])
+
+    def test_auth_rejects_incomplete_credentials_and_short_verification_secret(self):
+        for field in (*AUTH_CREDENTIALS, "short-verification"):
+            with self.subTest(field=field):
+                values = auth_values({})
+                if field == "short-verification":
+                    values["VERIFICATION_SECRET"] = "short"
+                else:
+                    del values[field]
+                self.config(values, auth_defaults=False)
+                with self.assertRaisesRegex(sync.SafeError, "VERIFICATION_SECRET" if field == "short-verification" else field):
+                    self.execute()
+                self.assertEqual(self.client.mutations, [])
+
+    def test_auth_repairs_empty_database_and_brevo_preserving_existing_credentials(self):
+        self.config({
+            "DATABASE_URL": {"secretManager": {"secret": "database", "version": "latest"}},
+            "EMAIL_MODE": "brevo",
+            "BREVO_API_KEY": {"secretManager": {"secret": "brevo", "version": "4"}},
+            "TRUST_PROXY": "",
+        }, auth_defaults=False)
+        self.client.secret_versions.update(database=gcloud_payload(DATABASE_URL.encode()),
+                                           brevo=gcloud_payload(b" dummy-brevo-key \n"))
+        legacy_credentials = {**AUTH_CREDENTIALS, "JWT_PRIVATE_KEY": "stale-key"}
+        self.client.resources[("secret", "humming-auth-runtime-secrets")] = secret(legacy_credentials)
+        active = ("secret", "humming-auth-env")
+        self.client.resources[active] = secret(auth_values({"DATABASE_URL": "", "BREVO_API_KEY": ""}))
+        self.execute()
+        self.assertEqual(sync.decode(self.client.resources[active]), auth_values({
+            "EMAIL_MODE": "brevo", "BREVO_API_KEY": " dummy-brevo-key \n", "TRUST_PROXY": "",
+        }))
+        self.assertEqual([args for args, _ in self.client.calls if args[0] == "gcloud"], [
+            ["gcloud", "secrets", "versions", "access", version, "--secret", name, "--project", sync.PROJECT,
+             "--format=get(payload.data)"] for name, version in (("database", "latest"), ("brevo", "4"))
+        ])
+        self.assertNotIn("dummy-brevo-key", self.output.getvalue())
+
+    def test_non_brevo_mode_accepts_intentionally_empty_optional_values(self):
+        values = auth_values({"EMAIL_MODE": "disabled", "BREVO_API_KEY": "", "TRUST_PROXY": ""})
+        self.config(values)
+        self.execute()
+        self.assertEqual(sync.decode(self.client.resources[("secret", "humming-auth-env")]), values)
+
+    def test_checked_in_auth_config_recovers_credentials_from_legacy_secret(self):
+        config_file = Path(sync.__file__).resolve().parents[1] / "kubernetes/environments/auth.json"
+        self.config(json.loads(config_file.read_text()), auth_defaults=False)
+        self.client.secret_versions.update({
+            "humming-auth-database-url": gcloud_payload(DATABASE_URL.encode()),
+            "humming-auth-brevo-api-key": gcloud_payload(b"dummy-key"),
+        })
+        active = ("secret", "humming-auth-env")
+        legacy = ("secret", "humming-auth-runtime-secrets")
+        self.client.resources[active] = secret({"DATABASE_URL": "", "BREVO_API_KEY": ""})
+        self.client.resources[legacy] = secret({**AUTH_CREDENTIALS, "BREVO_API_KEY": "stale-key"})
+        original_legacy = copy.deepcopy(self.client.resources[legacy])
+        self.execute()
+        repaired = sync.decode(self.client.resources[active])
+        self.assertEqual({key: repaired[key] for key in AUTH_CREDENTIALS}, AUTH_CREDENTIALS)
+        self.assertEqual(repaired["DATABASE_URL"], DATABASE_URL)
+        self.assertEqual(repaired["BREVO_API_KEY"], "dummy-key")
+        self.assertEqual(self.client.resources[legacy], original_legacy)
+        self.assertIn("humming-auth-service: rollout verified", self.output.getvalue())
+
     def test_values_exact_removal_metadata_and_no_leak(self):
         value = ' spaces "quotes" $HOME $(touch /tmp/never) \'single\'\nline\n\n'
         self.config({"A": value, "B": {"secretManager": {"secret": "database", "version": "latest"}}})
-        self.client.secret_versions["database"] = value.encode()
+        self.client.secret_versions["database"] = gcloud_payload(value.encode())
         self.client.resources[("secret", "humming-auth-env")] = secret({"DELETED": "old"})
         self.execute()
         obj = self.client.resources[("secret", "humming-auth-env")]
-        self.assertEqual(sync.decode(obj), {"A": value, "B": value})
+        self.assertEqual(sync.decode(obj), auth_values({"A": value, "B": value}))
         self.assertEqual(obj["metadata"]["labels"], {"keep": "yes"})
         self.assertEqual(obj["metadata"]["annotations"], {"other": "keep"})
         self.assertNotIn(value, self.output.getvalue())
         for argv, _ in self.client.calls:
             self.assertNotIn(value, " ".join(argv))
-        self.assertIn("--out-file=-", self.client.calls[0][0])
+        self.assertEqual(self.client.calls[0], (["gcloud", "secrets", "versions", "access", "latest",
+                                               "--secret", "database", "--project", sync.PROJECT,
+                                               "--format=get(payload.data)"], None))
 
     def test_secret_is_read_back_before_deployment_change_and_preserves_legacy_resources(self):
         self.config({
             "A": "expected",
             "DATABASE_URL": {"secretManager": {"secret": "auth-database", "version": "latest"}},
-        })
-        self.client.secret_versions["auth-database"] = b"resolved-database-url"
+        }, auth_defaults=False)
+        self.client.secret_versions["auth-database"] = gcloud_payload(DATABASE_URL.encode())
         app = self.client.resources[("deployment", "humming-auth-service")]["spec"]["template"]["spec"]["containers"][0]
         app["envFrom"] = [
             {"configMapRef": {"name": "humming-auth-service-config"}},
@@ -165,7 +282,7 @@ class EnvironmentTests(unittest.TestCase):
         }]
         preserved = {
             ("configmap", "humming-auth-service-config"): {"data": {"KEEP": "yes"}},
-            ("secret", "humming-auth-runtime-secrets"): secret({"KEEP": "yes"}),
+            ("secret", "humming-auth-runtime-secrets"): secret({"KEEP": "yes", **AUTH_CREDENTIALS}),
             ("secret", "humming-auth-db"): secret({"DATABASE_URL": "keep"}),
         }
         self.client.resources.update(copy.deepcopy(preserved))
@@ -184,8 +301,8 @@ class EnvironmentTests(unittest.TestCase):
         auth_environment = self.client.resources[("deployment", "humming-auth-service")]["spec"]["template"]["spec"]["containers"][0]
         self.assertEqual(auth_environment["envFrom"], [{"secretRef": {"name": "humming-auth-env"}}])
         self.assertNotIn("env", auth_environment)
-        self.assertEqual(sync.decode(self.client.resources[("secret", "humming-auth-env")])["DATABASE_URL"],
-                         "resolved-database-url")
+        self.assertEqual(sync.decode(self.client.resources[("secret", "humming-auth-env")]),
+                         auth_values({"A": "expected"}))
         for resource, value in preserved.items():
             self.assertEqual(self.client.resources[resource], value)
 
@@ -210,7 +327,7 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_noop_order_version_and_service_isolation(self):
         self.config({"B": "b", "A": {"secretManager": {"secret": "one", "version": "latest"}}})
-        self.client.secret_versions["one"] = b"a"
+        self.client.secret_versions["one"] = gcloud_payload(b"a")
         untouched = secret({"CATALOG": "keep"})
         self.client.resources[("secret", "humming-catalog-env")] = copy.deepcopy(untouched)
         self.execute()
@@ -247,7 +364,7 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_retry_after_secret_write_but_before_annotation(self):
         self.config({"A": "value"})
-        self.client.resources[("secret", "humming-auth-env")] = secret({"A": "value"})
+        self.client.resources[("secret", "humming-auth-env")] = secret(auth_values({"A": "value"}))
         self.execute()
         self.assertEqual(len(self.client.mutations), 1)
         self.assertEqual(self.client.mutations[0][0][1], "deployment")
@@ -289,6 +406,7 @@ class EnvironmentTests(unittest.TestCase):
               for kind, suffix, verbs in (("secrets", "env", ("get", "patch")),
                                           ("deployments.apps", "service", ("get", "patch", "list", "watch")))
               for verb in verbs),
+            ["auth", "can-i", "get", "secrets/humming-auth-runtime-secrets"],
         ])
         self.assertIn(sync.JENKINS_IDENTITY, self.output.getvalue())
         self.assertEqual(self.client.mutations, [])
@@ -324,7 +442,7 @@ class EnvironmentTests(unittest.TestCase):
                 self.client.resources[("deployment", "humming-auth-service")] = deployment()
                 if operation == "patch":
                     value = "expected" if resource.startswith("deployment/") else "old"
-                    self.client.resources[("secret", "humming-auth-env")] = secret({"A": value})
+                    self.client.resources[("secret", "humming-auth-env")] = secret(auth_values({"A": value}))
 
                 def reject(args, body, operation_name, target):
                     raise sync.CommandError(operation_name, target, category, 1)
@@ -362,7 +480,7 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual([json.loads(payload)[0]["value"] for _, payload in self.client.mutations],
                          ["1", "2", "1", "2"])
         synced = self.client.resources[("secret", "humming-auth-env")]
-        self.assertEqual(sync.decode(synced), {"A": "expected"})
+        self.assertEqual(sync.decode(synced), auth_values({"A": "expected"}))
         self.assertEqual(synced["metadata"]["labels"]["concurrent"], "keep")
         template = self.client.resources[("deployment", "humming-auth-service")]["spec"]["template"]
         self.assertEqual(template["metadata"]["annotations"]["concurrent"], "keep")
@@ -370,7 +488,7 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_rechecks_deployment_wiring_after_a_conflict(self):
         self.config({"A": "expected"})
-        self.client.resources[("secret", "humming-auth-env")] = secret({"A": "expected"})
+        self.client.resources[("secret", "humming-auth-env")] = secret(auth_values({"A": "expected"}))
 
         def change_wiring(args, body, operation, target):
             current = self.client.resources[("deployment", "humming-auth-service")]
@@ -385,7 +503,7 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_deployment_conflicts_are_bounded(self):
         self.config({"A": "expected"})
-        self.client.resources[("secret", "humming-auth-env")] = secret({"A": "expected"})
+        self.client.resources[("secret", "humming-auth-env")] = secret(auth_values({"A": "expected"}))
 
         def always_conflict(args, body, operation, target):
             raise sync.CommandError(operation, target, "Resource version conflict", 1)
@@ -397,7 +515,7 @@ class EnvironmentTests(unittest.TestCase):
 
     def test_deployment_conflict_does_not_overwrite_a_competing_checksum(self):
         self.config({"A": "expected"})
-        self.client.resources[("secret", "humming-auth-env")] = secret({"A": "expected"})
+        self.client.resources[("secret", "humming-auth-env")] = secret(auth_values({"A": "expected"}))
 
         def change_checksum(args, body, operation, target):
             current = self.client.resources[("deployment", "humming-auth-service")]
@@ -418,7 +536,7 @@ class EnvironmentTests(unittest.TestCase):
             with self.subTest(value=value):
                 self.client = FakeClient()
                 self.client.resources[("deployment", "humming-auth-service")] = deployment()
-                competing = secret({"A": value})
+                competing = secret(auth_values({"A": value}))
 
                 def concurrent_create(args, body, operation, target):
                     if args[0] == "create":
@@ -433,7 +551,7 @@ class EnvironmentTests(unittest.TestCase):
                     with self.assertRaisesRegex(sync.SafeError, "concurrent Secret change"):
                         self.execute()
                     self.assertEqual(len(self.client.mutations), 1)
-                self.assertEqual(sync.decode(competing), {"A": value})
+                self.assertEqual(sync.decode(competing), auth_values({"A": value}))
 
     def test_secret_data_changed_by_another_writer_is_never_overwritten_on_retry(self):
         self.config({"A": "expected"})

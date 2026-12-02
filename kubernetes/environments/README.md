@@ -19,9 +19,10 @@ Deployments are managed by their application repositories.
 
 ## JSON format
 
-Ordinary values are strings, including numeric-looking values. Sensitive values
-must use a Secret Manager reference; never commit credentials or connection
-strings in JSON.
+Ordinary values are strings, including numeric-looking values. Configure
+sensitive values with Secret Manager references. Auth can also carry forward
+its existing signing and verification credentials as described below. Keep
+credential values and connection strings out of JSON.
 
 ```json
 {
@@ -39,7 +40,8 @@ strings in JSON.
 Environment names must match `[A-Za-z_][A-Za-z0-9_]*`. Duplicate keys, empty
 objects, non-string ordinary values, NUL values, and malformed Secret Manager
 references fail validation. Deleting a key removes it from the Kubernetes
-Secret on the next sync. A final empty environment is unsupported.
+Secret on the next sync, except for the three Auth credentials carried forward
+when omitted. A final empty environment is unsupported.
 
 Run local, offline checks:
 
@@ -77,8 +79,10 @@ kubectl --context=gke_project-3ae33600-7198-48d4-a61_asia-south1_humming-cluster
 The RoleBinding grants the existing Kubernetes ServiceAccount permissions in
 `humming-dev`. The Role grants Secret creation in the namespace because RBAC
 cannot restrict top-level `create` by name. Sync uses named Secret get/patch
-and named Deployment get/patch/list/watch. `kubectl rollout status` uses a
-`metadata.name` selector for Deployment list and watch. Cleanup uses additional
+and named Deployment get/patch/list/watch. Auth preflight also checks the
+existing named read grant on `humming-auth-runtime-secrets`.
+`kubectl rollout status` uses a `metadata.name` selector for Deployment list
+and watch. Cleanup uses additional
 workload list and named legacy-resource permissions already in the manifest.
 
 The Jenkins preflight checks the actual API subject and permissions for every
@@ -107,9 +111,10 @@ on each referenced secret individually. The Workload Identity configuration is
 managed outside this repository. Kubernetes authentication for sync uses the pod
 token, and Secret Manager access continues to use the agent's Google credentials.
 
-Secret values are read as raw bytes, kept out of logs, and passed to Kubernetes
-without writing them to workspace files or command arguments. Keep tracing off
-for environment operations. Python cannot guarantee memory zeroization, so use
+Secret values are decoded from the CLI's base64 response in memory and passed
+to Kubernetes through stdin. Empty and whitespace-only Secret Manager values
+fail validation. Spaces and newlines in valid decoded credentials are preserved.
+Keep tracing off for environment operations. Python cannot guarantee memory zeroization, so use
 the existing trusted Jenkins agent and do not enable external debug tracing.
 
 ## Routine Jenkins sync
@@ -122,6 +127,19 @@ unrelated metadata. Secret creation races and resource-version conflicts are
 checked against fresh reads, up to three write attempts. If another writer
 changes Secret values and they differ from the desired values, the sync stops
 for review. Deployment patches use a fresh read and revalidate the app wiring.
+The sync checks for a valid PostgreSQL `DATABASE_URL` for Auth and wherever
+that key is configured, and requires `BREVO_API_KEY` in Brevo mode. Fields
+such as development `TRUST_PROXY` may be intentionally empty.
+
+Auth sync preserves `JWT_PRIVATE_KEY`, `JWT_PUBLIC_KEYS` and `VERIFICATION_SECRET`
+when omitted from JSON. It prefers the Secret used by the current Deployment
+and checks the other existing Auth Secret for missing credentials. The two JWT
+keys are carried forward together. The sync stops if a required credential is
+unavailable, including in development, so a rollout cannot replace existing
+credentials with ephemeral keys. To recover, confirm the original credentials
+are available in `humming-auth-env` or `humming-auth-runtime-secrets` before
+rerunning the sync.
+
 After creating or updating the Secret, Jenkins reads it back and verifies the
 complete expected key/value map without printing values. Only changed values
 update the Deployment's

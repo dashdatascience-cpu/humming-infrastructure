@@ -10,12 +10,15 @@ import re
 import subprocess
 import sys
 from pathlib import Path
+from urllib.parse import urlsplit
 
 SERVICES = ("auth", "catalog", "ingestion", "playback", "library")
 PROJECT = "project-3ae33600-7198-48d4-a61"
 NAMESPACE = "humming-dev"
 JENKINS_IDENTITY = "system:serviceaccount:jenkins:jenkins-gcp-agent"
 WRITE_ATTEMPTS = 3
+AUTH_LEGACY_SECRET = "humming-auth-runtime-secrets"
+AUTH_CREDENTIAL_GROUPS = (("JWT_PRIVATE_KEY", "JWT_PUBLIC_KEYS"), ("VERIFICATION_SECRET",))
 ANNOTATION = "humming.io/environment-sha256"
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SECRET_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -157,6 +160,8 @@ class Client:
             for verb in ("get", "patch", "list", "watch"):
                 # rollout status lists and watches with a metadata.name field selector.
                 self.require_permission(verb, f"deployments.apps/humming-{service}-service")
+        if "auth" in services:
+            self.require_permission("get", f"secrets/{AUTH_LEGACY_SECRET}")
         print(f"Kubernetes permissions verified for {len(services)} service(s) in {NAMESPACE}")
 
     def require_permission(self, verb, resource):
@@ -175,16 +180,20 @@ class Client:
                 values[key] = value
                 continue
             ref = value["secretManager"]
+            raw = self.run(["gcloud", "secrets", "versions", "access", ref["version"],
+                            "--secret", ref["secret"], "--project", PROJECT, "--format=get(payload.data)"],
+                           "Secret Manager access",
+                           f"{ref['secret']}/versions/{ref['version']} for {key} in project {PROJECT}")
+            # Strip framing from the CLI's base64 representation, never from the decoded value.
+            encoded = raw.strip()
             try:
-                # --out-file=- returns raw bytes; unlike formatted CLI output it preserves
-                # trailing newlines. No resolved value goes in argv or a disk file.
-                raw = self.run(["gcloud", "secrets", "versions", "access", ref["version"],
-                                "--secret", ref["secret"], "--project", PROJECT,
-                                "--out-file=-"], "Secret Manager access",
-                               f"{ref['secret']}/versions/{ref['version']} for {key} in project {PROJECT}")
-                values[key] = raw.decode("utf-8")
+                values[key] = base64.b64decode(encoded, altchars=b"-_", validate=True).decode("utf-8")
             except UnicodeError:
                 raise SafeError(f"Secret Manager value for {key} is not UTF-8") from None
+            except ValueError:
+                raise SafeError(f"Secret Manager returned invalid base64 for {key}") from None
+            if not values[key].strip():
+                raise SafeError(f"Secret Manager returned an empty or whitespace-only value for {key}")
             if "\x00" in values[key]:
                 raise SafeError(f"Secret Manager value for {key} contains NUL")
         return values
@@ -264,7 +273,7 @@ def legacy_auth_environment(app):
     refs = app.get("envFrom", [])
     expected_refs = [
         {"configMapRef": {"name": "humming-auth-service-config"}},
-        {"secretRef": {"name": "humming-auth-runtime-secrets"}},
+        {"secretRef": {"name": AUTH_LEGACY_SECRET}},
     ]
     if len(refs) != 2 or {json.dumps(ref, sort_keys=True) for ref in refs} != {
             json.dumps(ref, sort_keys=True) for ref in expected_refs}:
@@ -337,6 +346,66 @@ def reconcile_deployment(client, service, name, secret_name, original, values):
     print(f"{name}: rollout verified")
 
 
+def preserve_auth_credentials(client, values, managed_secret, migrating):
+    missing_groups = [group for group in AUTH_CREDENTIAL_GROUPS if any(key not in values for key in group)]
+    if not missing_groups:
+        return
+    sources = (AUTH_LEGACY_SECRET, managed_secret) if migrating else (managed_secret, AUTH_LEGACY_SECRET)
+    for source in sources:
+        resource = client.get("secret", source) if isinstance(source, str) else source
+        data = resource.get("data", {}) if resource is not None else {}
+        for group in missing_groups[:]:
+            existing = decode({"data": {key: data[key] for key in group if key in data}})
+            if any(value.strip() for value in existing.values()):
+                # Keep a JWT pair together rather than merging partial pairs from different Secrets.
+                for key, value in existing.items():
+                    values.setdefault(key, value)
+                missing_groups.remove(group)
+        if not missing_groups:
+            return
+
+
+def postgres_url(value):
+    if (not value.startswith(("postgres://", "postgresql://"))
+            or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
+            or re.search(r"%(?![0-9a-fA-F]{2})", value)):
+        return False
+    try:
+        parsed = urlsplit(value)
+        port = parsed.port
+    except ValueError:
+        return False
+    return bool(parsed.hostname and "#" not in value and port != 0)
+
+
+def validate_environment(service, values):
+    size = 0
+    for key, value in values.items():
+        if "\x00" in value:
+            raise SafeError(f"{service}: {key} contains NUL")
+        try:
+            size += len(key.encode("utf-8")) + len(value.encode("utf-8"))
+        except UnicodeError:
+            raise SafeError(f"{service}: {key} is not valid UTF-8") from None
+    if size > 1000000:
+        raise SafeError(f"humming-{service}-service: environment exceeds Kubernetes Secret size limit")
+    if (service == "auth" or "DATABASE_URL" in values) and not postgres_url(values.get("DATABASE_URL", "")):
+        raise SafeError(f"{service}: DATABASE_URL must be a non-empty PostgreSQL connection URL")
+    if values.get("EMAIL_MODE") == "brevo" and not values.get("BREVO_API_KEY", "").strip():
+        raise SafeError(f"{service}: BREVO_API_KEY is required when EMAIL_MODE is brevo")
+    if service == "auth":
+        missing = [key for group in AUTH_CREDENTIAL_GROUPS for key in group if not values.get(key, "").strip()]
+        if missing:
+            raise SafeError(f"auth: missing existing credentials: {', '.join(missing)}")
+        if len(values["VERIFICATION_SECRET"].encode("utf-16-le")) < 64:
+            raise SafeError("auth: VERIFICATION_SECRET must be at least 32 characters")
+        if values.get("EMAIL_MODE") == "webhook" and not (
+                values.get("EMAIL_WEBHOOK_URL", "").startswith("https://")
+                and len(values.get("EMAIL_WEBHOOK_TOKEN", "")) >= 16
+                and values["EMAIL_WEBHOOK_TOKEN"].strip()):
+            raise SafeError("auth: webhook email requires an HTTPS EMAIL_WEBHOOK_URL and an EMAIL_WEBHOOK_TOKEN of at least 16 characters")
+
+
 def execute(client, mode, services, directory):
     if mode == "preflight":
         client.preflight(services)
@@ -357,11 +426,13 @@ def execute(client, mode, services, directory):
         deployment = client.get("deployment", name)
         old = client.get("secret", secret_name)
         values = resolved[service]
-        validate_deployment(service, name, secret_name, deployment, values)
+        migrating = validate_deployment(service, name, secret_name, deployment, values)
+        if service == "auth":
+            preserve_auth_credentials(client, values, old, migrating)
+            validate_deployment(service, name, secret_name, deployment, values)
+        validate_environment(service, values)
         if old and old.get("immutable") and decode(old) != values:
             raise SafeError(f"{secret_name}: immutable Secret cannot be updated")
-        if sum(len(key.encode()) + len(value.encode()) for key, value in values.items()) > 1000000:
-            raise SafeError(f"{name}: environment exceeds Kubernetes Secret size limit")
         plans.append((service, name, secret_name, deployment, old, values))
     for service, name, secret_name, deployment, old, values in plans:
         changed = client.write_secret(secret_name, old, values)
