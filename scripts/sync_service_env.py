@@ -14,6 +14,8 @@ from pathlib import Path
 SERVICES = ("auth", "catalog", "ingestion", "playback", "library")
 PROJECT = "project-3ae33600-7198-48d4-a61"
 NAMESPACE = "humming-dev"
+JENKINS_IDENTITY = "system:serviceaccount:jenkins:jenkins-gcp-agent"
+WRITE_ATTEMPTS = 3
 ANNOTATION = "humming.io/environment-sha256"
 NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 SECRET_NAME = re.compile(r"^[A-Za-z0-9_-]+$")
@@ -22,6 +24,51 @@ VERSION = re.compile(r"^(latest|[1-9][0-9]*)$")
 
 class SafeError(Exception):
     """Only identifiers and fixed messages may be included in this exception."""
+
+
+class CommandError(SafeError):
+    def __init__(self, operation, target, category, exit_code):
+        self.category = category
+        super().__init__(f"{operation} {target}: {category} (exit {exit_code})")
+
+
+KUBERNETES_REASONS = {
+    b"AlreadyExists": "Already exists",
+    b"BadRequest": "Invalid resource",
+    b"Conflict": "Resource version conflict",
+    b"Forbidden": "Forbidden",
+    b"Invalid": "Invalid resource",
+    b"NotFound": "Not found",
+    b"ServerTimeout": "Timeout",
+    b"ServiceUnavailable": "API connectivity failure",
+    b"Timeout": "Timeout",
+    b"Unauthorized": "Unauthorized",
+}
+
+
+def failure_category(stderr):
+    # Match known markers privately. An API error can include the request body.
+    status = re.search(rb"^Error from server \(([A-Za-z]+)\):", stderr, re.MULTILINE)
+    reason = KUBERNETES_REASONS.get(status[1]) if status else None
+    if reason is not None:
+        return reason
+    patterns = (
+        ("Forbidden", rb"\bPERMISSION_DENIED\b|\bis forbidden:|Permission 'secretmanager\.versions\.access' denied"),
+        ("Unauthorized", rb"\(Unauthorized\)|\bUNAUTHENTICATED\b|server has asked for the client to provide credentials|"
+                         rb"^error: Unauthorized|no configuration has been provided"),
+        ("Not found", rb"\bNOT_FOUND\b|^error: object has been deleted$|Secret (?:Version )?\[.+\] not found"),
+        ("Already exists", rb"\bALREADY_EXISTS\b"),
+        ("Resource version conflict", rb"the object has been modified;"),
+        ("Invalid resource", rb"\b(?:INVALID_ARGUMENT|FAILED_PRECONDITION)\b|^The .+ is invalid:|"
+                             rb"^(?:error: )?The request is invalid:"),
+        ("Timeout", rb"\bDEADLINE_EXCEEDED\b|timed out|context deadline exceeded|exceeded its progress deadline|i/o timeout"),
+        ("API connectivity failure", rb"\bUNAVAILABLE\b|unable to connect to the server|connection refused|connection reset|"
+                                    rb"no such host|no route to host|x509:|TLS handshake|network is unreachable"),
+    )
+    for category, pattern in patterns:
+        if re.search(pattern, stderr, re.IGNORECASE | re.MULTILINE):
+            return category
+    return "Unknown error"
 
 
 def unique_object(pairs):
@@ -75,22 +122,50 @@ def decode(resource):
 
 
 class Client:
-    def run(self, args, payload=None):
+    def run(self, args, operation, target, *, payload=None, timeout=60):
         # Never echo stdout/stderr on errors: server messages may contain the payload.
         try:
-            result = subprocess.run(args, input=payload, stdout=subprocess.PIPE,
-                                    stderr=subprocess.PIPE, check=False)
+            result = subprocess.run(args, input=payload, capture_output=True,
+                                    check=False, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            raise CommandError(operation, target, "Timeout", "unavailable") from None
         except OSError:
-            raise SafeError(f"Unable to execute {args[0]}") from None
+            raise CommandError(operation, target, "Unable to execute", "unavailable") from None
         if result.returncode:
-            raise SafeError(f"{args[0]} operation failed; check identity, permissions and resource availability")
+            category = failure_category(result.stderr)
+            if (operation == "kubectl auth can-i" and result.returncode == 1
+                    and (result.stdout.strip() == b"no" or result.stdout.startswith(b"no - "))):
+                category = "Forbidden"
+            raise CommandError(operation, target, category, result.returncode)
         return result.stdout
 
-    def kubectl(self, *args, payload=None):
-        return self.run(["kubectl", "-n", NAMESPACE, *args], payload)
+    def kubectl(self, operation, resource, *args, **kwargs):
+        return self.run(["kubectl", "-n", NAMESPACE, *args], f"kubectl {operation}",
+                        f"{resource} in namespace {NAMESPACE}", **kwargs)
+
+    def preflight(self, services):
+        raw = self.kubectl("auth whoami", "runtime identity", "auth", "whoami",
+                           "-o", "jsonpath={.status.userInfo.username}")
+        if raw.strip() != JENKINS_IDENTITY.encode():
+            raise SafeError(f"Kubernetes runtime identity mismatch in namespace {NAMESPACE}; "
+                            f"expected {JENKINS_IDENTITY}. Check the agent ServiceAccount and kubeconfig")
+        print(f"Kubernetes runtime identity verified: {JENKINS_IDENTITY}", flush=True)
+        self.require_permission("create", "secrets")
+        for service in services:
+            for verb in ("get", "patch"):
+                self.require_permission(verb, f"secrets/humming-{service}-env")
+            for verb in ("get", "patch", "list", "watch"):
+                # rollout status lists and watches with a metadata.name field selector.
+                self.require_permission(verb, f"deployments.apps/humming-{service}-service")
+        print(f"Kubernetes permissions verified for {len(services)} service(s) in {NAMESPACE}")
+
+    def require_permission(self, verb, resource):
+        raw = self.kubectl("auth can-i", f"{verb} {resource}", "auth", "can-i", verb, resource)
+        if raw.strip() != b"yes":
+            raise SafeError(f"Unexpected permission response for {verb} {resource} in namespace {NAMESPACE}")
 
     def get(self, kind, name):
-        raw = self.kubectl("get", kind, name, "--ignore-not-found", "-o", "json")
+        raw = self.kubectl("get", f"{kind}/{name}", "get", kind, name, "--ignore-not-found", "-o", "json")
         return json.loads(raw) if raw.strip() else None
 
     def resolve(self, config):
@@ -105,52 +180,70 @@ class Client:
                 # trailing newlines. No resolved value goes in argv or a disk file.
                 raw = self.run(["gcloud", "secrets", "versions", "access", ref["version"],
                                 "--secret", ref["secret"], "--project", PROJECT,
-                                "--out-file=-"])
+                                "--out-file=-"], "Secret Manager access",
+                               f"{ref['secret']}/versions/{ref['version']} for {key} in project {PROJECT}")
                 values[key] = raw.decode("utf-8")
-            except (SafeError, UnicodeError):
-                raise SafeError(f"Cannot resolve Secret Manager reference for {key}") from None
+            except UnicodeError:
+                raise SafeError(f"Secret Manager value for {key} is not UTF-8") from None
             if "\x00" in values[key]:
                 raise SafeError(f"Secret Manager value for {key} contains NUL")
         return values
 
-    def write_secret(self, name, old, values):
-        if old is not None and decode(old) == values:
-            return False
-        if old is None:
-            body = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
-                    "metadata": {"name": name, "namespace": NAMESPACE}, "data": encode(values)}
-            self.kubectl("create", "-f", "-", payload=json.dumps(body).encode())
-        else:
-            if old.get("immutable"):
-                raise SafeError(f"{name}: immutable Secret cannot be updated")
-            # Replace the ENTIRE data map, including deleted keys, with an optimistic
-            # concurrency guard. JSON Patch leaves all other metadata untouched.
-            patch = [{"op": "test", "path": "/metadata/resourceVersion",
-                      "value": old["metadata"]["resourceVersion"]},
-                     {"op": "add", "path": "/data", "value": encode(values)}]
-            self.kubectl("patch", "secret", name, "--type=json", "--patch-file=/dev/stdin",
-                         payload=json.dumps(patch).encode())
-        return True
+    def write_secret(self, name, original, values):
+        original_values = decode(original) if original is not None else None
+        for attempt in range(WRITE_ATTEMPTS):
+            current = self.get("secret", name)
+            current_values = decode(current) if current is not None else None
+            if current_values == values:
+                return False
+            if (current_values != original_values or resource_uid(current) != resource_uid(original)):
+                raise SafeError(f"secret/{name} in namespace {NAMESPACE}: concurrent Secret change; review before retrying")
+            try:
+                if current is None:
+                    body = {"apiVersion": "v1", "kind": "Secret", "type": "Opaque",
+                            "metadata": {"name": name, "namespace": NAMESPACE}, "data": encode(values)}
+                    self.kubectl("create", f"secret/{name}", "create", "-f", "-",
+                                 payload=json.dumps(body).encode())
+                else:
+                    if current.get("immutable"):
+                        raise SafeError(f"{name}: immutable Secret cannot be updated")
+                    # A JSON Patch add replaces the whole map even if data already exists.
+                    self.patch("secret", name, current, "add", "/data", encode(values))
+                return True
+            except CommandError as error:
+                retry_category = "Already exists" if current is None else "Resource version conflict"
+                if error.category != retry_category or attempt == WRITE_ATTEMPTS - 1:
+                    raise
 
     def verify_secret(self, name, expected):
         actual = self.get("secret", name)
         if actual is None or decode(actual) != expected:
             raise SafeError(f"{name}: Kubernetes Secret verification failed; expected environment keys are missing or differ")
 
-    def patch_deployment(self, deployment, values):
-        template = copy.deepcopy(deployment["spec"]["template"])
-        template.setdefault("metadata", {}).setdefault("annotations", {})[ANNOTATION] = digest(values)
-        patch = [{"op": "test", "path": "/metadata/resourceVersion",
-                  "value": deployment["metadata"]["resourceVersion"]},
-                 {"op": "replace", "path": "/spec/template", "value": template}]
-        self.kubectl("patch", "deployment", deployment["metadata"]["name"],
-                     "--type=json", "--patch-file=/dev/stdin", payload=json.dumps(patch).encode())
+    def patch(self, kind, name, current, operation, path, value):
+        # Supply the read version so the API server returns a native conflict for stale writes.
+        patch = [{"op": "replace", "path": "/metadata/resourceVersion",
+                  "value": current["metadata"]["resourceVersion"]},
+                 {"op": operation, "path": path, "value": value}]
+        self.kubectl("patch", f"{kind}/{name}", "patch", kind, name, "--type=json",
+                     "--patch-file=/dev/stdin", payload=json.dumps(patch).encode())
 
     def rollout(self, name):
         try:
-            self.kubectl("rollout", "status", f"deployment/{name}", "--timeout=600s")
-        except SafeError:
-            raise SafeError(f"{name}: rollout failed or timed out; environment is PENDING. Rerun to recover/check it") from None
+            raw = self.kubectl("rollout status", f"deployment/{name}", "rollout", "status",
+                               f"deployment/{name}", "--timeout=600s", timeout=660)
+        except CommandError as error:
+            raise SafeError(f"{error}; environment rollout is PENDING") from None
+        if f'deployment "{name}" successfully rolled out'.encode() not in raw.splitlines():
+            raise SafeError(f"deployment/{name} in namespace {NAMESPACE}: rollout was not confirmed; environment is PENDING")
+
+
+def resource_uid(resource):
+    return resource["metadata"].get("uid") if resource is not None else None
+
+
+def environment_annotation(deployment):
+    return deployment["spec"]["template"].get("metadata", {}).get("annotations", {}).get(ANNOTATION)
 
 
 def application(deployment):
@@ -183,13 +276,71 @@ def legacy_auth_environment(app):
     return app.get("env", []) in ([], [expected_database_url])
 
 
-def migrate_auth_environment(deployment):
-    _, app = application({"spec": {"template": deployment["spec"]["template"]}})
-    app["envFrom"] = [{"secretRef": {"name": "humming-auth-env"}}]
-    app.pop("env", None)
+def validate_deployment(service, name, secret_name, deployment, values):
+    if deployment is None:
+        if service == "auth":
+            raise SafeError(f"{name}: initial migration incomplete; deploy the Auth workload in {NAMESPACE} before environment sync")
+        return False
+    _, app = application(deployment)
+    if not managed(app, secret_name):
+        if service == "auth" and legacy_auth_environment(app):
+            return True
+        raise SafeError(f"{name}: initial migration incomplete; expected {secret_name} or the known legacy Auth configuration; review the Deployment before sync")
+    if set(values) & {item["name"] for item in app.get("env", [])}:
+        raise SafeError(f"{name}: JSON conflicts with preserved downward/resource API variable")
+    return False
+
+
+def reconcile_deployment(client, service, name, secret_name, original, values):
+    checksum = digest(values)
+    original_annotation = environment_annotation(original) if original is not None else None
+    original_migration = validate_deployment(service, name, secret_name, original, values)
+    for attempt in range(WRITE_ATTEMPTS):
+        current = client.get("deployment", name)
+        if original is not None and (current is None or resource_uid(original) != resource_uid(current)):
+            raise SafeError(f"deployment/{name} in namespace {NAMESPACE}: Deployment disappeared or was replaced; review before retrying")
+        migrate_auth = validate_deployment(service, name, secret_name, current, values)
+        if current is None:
+            print(f"{name}: Secret prepared; application deployment PENDING (no restart)")
+            return
+        if migrate_auth and not original_migration:
+            raise SafeError(f"deployment/{name} in namespace {NAMESPACE}: Auth environment wiring changed during sync; review before retrying")
+        annotation = environment_annotation(current)
+        if annotation not in (original_annotation, checksum):
+            raise SafeError(f"deployment/{name} in namespace {NAMESPACE}: concurrent environment annotation change; review before retrying")
+        if not migrate_auth and annotation == checksum:
+            break
+        desired = copy.deepcopy(current)
+        template = desired["spec"]["template"]
+        template.setdefault("metadata", {}).setdefault("annotations", {})[ANNOTATION] = checksum
+        if migrate_auth:
+            _, app = application(desired)
+            app["envFrom"] = [{"secretRef": {"name": secret_name}}]
+            app.pop("env", None)
+        try:
+            client.patch("deployment", name, current, "replace", "/spec/template", template)
+        except CommandError as error:
+            if error.category != "Resource version conflict" or attempt == WRITE_ATTEMPTS - 1:
+                raise
+        else:
+            print(f"{name}: rollout requested")
+            break
+
+    # A previous attempt may have written the annotation and then failed the rollout.
+    client.rollout(name)
+    rolled_out = client.get("deployment", name)
+    if (rolled_out is None or resource_uid(rolled_out) != resource_uid(current)
+            or environment_annotation(rolled_out) != checksum
+            or validate_deployment(service, name, secret_name, rolled_out, values)):
+        raise SafeError(f"deployment/{name} in namespace {NAMESPACE}: environment configuration changed during rollout")
+    client.verify_secret(secret_name, values)
+    print(f"{name}: rollout verified")
 
 
 def execute(client, mode, services, directory):
+    if mode == "preflight":
+        client.preflight(services)
+        return
     # All config validation and ALL secret resolution precede Kubernetes mutation.
     configs = {service: load_config(directory / f"{service}.json") for service in services}
     if mode == "validate":
@@ -198,56 +349,30 @@ def execute(client, mode, services, directory):
     if mode != "sync":
         raise SafeError("Unsupported environment operation")
     resolved = {service: client.resolve(config) for service, config in configs.items()}
+    # The CLI also enforces preflight when invoked outside Jenkins.
+    client.preflight(services)
     plans = []
     for service in services:
         name, secret_name = f"humming-{service}-service", f"humming-{service}-env"
         deployment = client.get("deployment", name)
-        if service == "auth" and deployment is None:
-            raise SafeError(f"{name}: initial migration incomplete; deploy the Auth workload in {NAMESPACE} before environment sync")
         old = client.get("secret", secret_name)
         values = resolved[service]
-        migrate_auth = False
-        if deployment is not None:
-            _, app = application(deployment)
-            if not managed(app, secret_name):
-                if service == "auth" and legacy_auth_environment(app):
-                    migrate_auth = True
-                    dynamic = []
-                else:
-                    raise SafeError(f"{name}: initial migration incomplete; expected {secret_name} or the known legacy Auth configuration; review the Deployment before sync")
-            else:
-                dynamic = app.get("env", [])
-        else:
-            dynamic = []
-        if dynamic and set(values) & {item["name"] for item in dynamic}:
-            raise SafeError(f"{name}: JSON conflicts with preserved downward/resource API variable")
+        validate_deployment(service, name, secret_name, deployment, values)
         if old and old.get("immutable") and decode(old) != values:
             raise SafeError(f"{secret_name}: immutable Secret cannot be updated")
         if sum(len(key.encode()) + len(value.encode()) for key, value in values.items()) > 1000000:
             raise SafeError(f"{name}: environment exceeds Kubernetes Secret size limit")
-        plans.append((name, secret_name, deployment, old, values, migrate_auth))
-    for name, secret_name, deployment, old, values, migrate_auth in plans:
+        plans.append((service, name, secret_name, deployment, old, values))
+    for service, name, secret_name, deployment, old, values in plans:
         changed = client.write_secret(secret_name, old, values)
         client.verify_secret(secret_name, values)
         print(f"{secret_name}: {'updated' if changed else 'unchanged'}; verified {len(values)} environment keys")
-        if deployment is None:
-            print(f"{name}: Secret prepared; application deployment PENDING (no restart)")
-            continue
-        annotation = deployment["spec"]["template"].get("metadata", {}).get("annotations", {}).get(ANNOTATION)
-        if migrate_auth or annotation != digest(values):
-            if migrate_auth:
-                migrate_auth_environment(deployment)
-            client.patch_deployment(deployment, values)
-            print(f"{name}: rollout requested")
-        # Always check even a no-op: last attempt may have failed after writing the
-        # Secret or annotation. Never record success before rollout status succeeds.
-        client.rollout(name)
-        print(f"{name}: rollout verified")
+        reconcile_deployment(client, service, name, secret_name, deployment, values)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("mode", choices=("validate", "sync"))
+    parser.add_argument("mode", choices=("validate", "preflight", "sync"))
     parser.add_argument("--service", choices=("all", *SERVICES), required=True)
     parser.add_argument("--directory", type=Path,
                         default=Path(__file__).resolve().parents[1] / "kubernetes/environments")

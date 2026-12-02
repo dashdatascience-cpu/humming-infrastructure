@@ -52,18 +52,60 @@ python3 scripts/sync_service_env.py validate --service auth
 permissions are checked by Jenkins. Empty environment files are rejected and
 must be completed with the application's actual settings before syncing.
 
-Before the first sync, apply `jenkins/jenkins-environment-rbac.yaml` so the
-Jenkins identity can create the managed Secrets. Kubernetes RBAC cannot limit
-the `create` verb with `resourceNames`; the added permission is therefore
-namespace-scoped to `humming-dev`. Existing get/patch and cleanup access remains
-restricted to the named resources in that Role.
+## Kubernetes authentication and RBAC
+
+The `humming-node24` Jenkins agent must run in `humming-cluster`, in namespace
+`jenkins`, with `serviceAccountName: jenkins-gcp-agent` and the default
+Kubernetes API service account token and CA mounted in its `gcloud` container.
+Environment sync uses kubectl's in-cluster configuration, including the API
+endpoint from the pod environment and its mounted token and CA. Its empty
+`KUBECONFIG` prevents loading a user's kubeconfig. The GKE credential plugin
+uses Google credentials, which can identify a different Kubernetes subject.
+
+An operator with permission to manage the namespaced Role and RoleBinding
+should apply the manifest if that grant is missing or out of date. Use operator
+credentials and confirm the target cluster before applying it.
+
+```sh
+gcloud container clusters get-credentials humming-cluster \
+  --region=asia-south1 --project=project-3ae33600-7198-48d4-a61
+kubectl config current-context
+kubectl --context=gke_project-3ae33600-7198-48d4-a61_asia-south1_humming-cluster \
+  apply -f jenkins/jenkins-environment-rbac.yaml
+```
+
+The RoleBinding grants the existing Kubernetes ServiceAccount permissions in
+`humming-dev`. The Role grants Secret creation in the namespace because RBAC
+cannot restrict top-level `create` by name. Sync uses named Secret get/patch
+and named Deployment get/patch/list/watch. `kubectl rollout status` uses a
+`metadata.name` selector for Deployment list and watch. Cleanup uses additional
+workload list and named legacy-resource permissions already in the manifest.
+
+The Jenkins preflight checks the actual API subject and permissions for every
+selected service. It expects `system:serviceaccount:jenkins:jenkins-gcp-agent`.
+To repeat the preflight without writes, run this in the job checkout in the
+same Jenkins `gcloud` container.
+
+```sh
+unset KUBERNETES_MASTER
+export KUBECONFIG=/dev/null
+kubectl -n humming-dev auth whoami -o 'jsonpath={.status.userInfo.username}{"\n"}'
+python3 scripts/sync_service_env.py preflight --service auth
+```
+
+The `whoami` command requests only the username. A local `--as` check cannot
+establish which identity the agent actually uses. If the in-cluster identity
+differs, correct the pod template or token mount before running the sync.
 
 ## Secret Manager
 
-Create each referenced Secret Manager secret and grant the existing Jenkins GCP
-identity `roles/secretmanager.secretAccessor` on that secret only. The identity
-and its Workload Identity binding are managed outside this repository; do not
-add service-account keys or project-wide access.
+Create each referenced secret in `project-3ae33600-7198-48d4-a61` and ensure the
+referenced version is enabled. Auth uses `humming-auth-database-url` and
+`humming-auth-brevo-api-key`. Grant the existing Jenkins Workload Identity
+principal or its mapped IAM service account `roles/secretmanager.secretAccessor`
+on each referenced secret individually. The Workload Identity configuration is
+managed outside this repository. Kubernetes authentication for sync uses the pod
+token, and Secret Manager access continues to use the agent's Google credentials.
 
 Secret values are read as raw bytes, kept out of logs, and passed to Kubernetes
 without writing them to workspace files or command arguments. Keep tracing off
@@ -73,9 +115,13 @@ the existing trusted Jenkins agent and do not enable external debug tracing.
 ## Routine Jenkins sync
 
 Select `DEPLOY_MODE=ENV_SYNC_ONLY` and `ENV_SERVICE=auth` (the Jenkins defaults).
-The pipeline validates `kubernetes/environments/auth.json` and resolves every
-selected Secret Manager reference before its first Kubernetes write. Each
-Secret's complete data map is reconciled; unrelated metadata is preserved.
+The pipeline validates `kubernetes/environments/auth.json`, runs the Kubernetes
+preflight and resolves every selected Secret Manager reference before its first
+Kubernetes write. Each Secret's complete data map is reconciled, preserving
+unrelated metadata. Secret creation races and resource-version conflicts are
+checked against fresh reads, up to three write attempts. If another writer
+changes Secret values and they differ from the desired values, the sync stops
+for review. Deployment patches use a fresh read and revalidate the app wiring.
 After creating or updating the Secret, Jenkins reads it back and verifies the
 complete expected key/value map without printing values. Only changed values
 update the Deployment's
@@ -101,6 +147,30 @@ owner must ensure its `app` container references the matching
 `humming-<service>-env` Secret before deploying. Auth must already have its
 Deployment so Jenkins can verify the rollout; a missing Auth Deployment fails
 the sync as incomplete setup.
+
+## Troubleshooting and recovery
+
+- An identity mismatch points to the agent ServiceAccount or kubeconfig. Check
+  the pod template and repeat `whoami` in its `gcloud` container. For Kubernetes
+  `Unauthorized` or `API connectivity failure`, check the mounted token and CA,
+  the in-cluster API endpoint and connectivity from the agent.
+- For a preflight `Forbidden`, check the exact verb, namespace and resource in
+  the message against the live Role and RoleBinding. A preflight pass followed
+  by a write failure can indicate admission policy or a permission change.
+- For a Secret Manager error, check the referenced ID, version and per-secret
+  IAM grant for the agent's Google identity. A `Not found` response can also
+  reflect restricted access. Keep payloads, raw Secret output and debug traces
+  out of Jenkins logs and shared troubleshooting output.
+- For a concurrent change, review the competing writer and the intended
+  configuration before rerunning. For an invalid resource or unverified rollout,
+  resolve the reported issue first. The rollout timeout remains 600 seconds.
+- To resume a partial sync, rerun `ENV_SYNC_ONLY` for the same service after
+  correcting the problem. A Secret write can succeed before a Deployment patch
+  or rollout fails. The rerun checks Secret contents and the existing annotation
+  and verifies rollout health even when no write is needed. To roll back an
+  environment value, restore the reviewed JSON or select a known-good Secret
+  Manager version, then rerun sync. Preserve the legacy Auth resources during
+  recovery.
 
 ## Guarded legacy cleanup
 

@@ -38,14 +38,16 @@ pipeline {
                           jq \
                           python3
 
-                        echo "Connecting to Humming GKE cluster..."
-                        gcloud container clusters get-credentials \
-                          humming-cluster \
-                          --region=asia-south1 \
-                          --project=project-3ae33600-7198-48d4-a61
+                        if [ "$DEPLOY_MODE" != ENV_SYNC_ONLY ]; then
+                            echo "Connecting to Humming GKE cluster..."
+                            gcloud container clusters get-credentials \
+                              humming-cluster \
+                              --region=asia-south1 \
+                              --project=project-3ae33600-7198-48d4-a61
 
-                        echo "Verifying Kubernetes connection..."
-                        kubectl config current-context
+                            echo "Verifying Kubernetes connection..."
+                            kubectl config current-context
+                        fi
                     '''
                 }
             }
@@ -138,6 +140,22 @@ pipeline {
             }
         }
 
+        stage('Preflight Environment Sync') {
+            when { expression { params.DEPLOY_MODE == 'ENV_SYNC_ONLY' } }
+            steps {
+                container('gcloud') {
+                    sh '''
+                        set +x
+                        set -eu
+                        # Use kubectl's in-cluster credentials from this agent pod.
+                        unset KUBERNETES_MASTER
+                        export KUBECONFIG=/dev/null
+                        python3 scripts/sync_service_env.py preflight --service "$ENV_SERVICE"
+                    '''
+                }
+            }
+        }
+
         stage('Manage Service Environments') {
             when { expression { params.DEPLOY_MODE == 'ENV_SYNC_ONLY' } }
             steps {
@@ -145,6 +163,8 @@ pipeline {
                     sh '''
                         set +x
                         set -eu
+                        unset KUBERNETES_MASTER
+                        export KUBECONFIG=/dev/null
                         python3 scripts/sync_service_env.py sync --service "$ENV_SERVICE"
                     '''
                 }

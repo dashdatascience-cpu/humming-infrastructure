@@ -4,8 +4,10 @@ import importlib.util
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SPEC = importlib.util.spec_from_file_location("sync", Path(__file__).resolve().parents[1] / "scripts/sync_service_env.py")
 sync = importlib.util.module_from_spec(SPEC)
@@ -35,24 +37,36 @@ class FakeClient(sync.Client):
         self.mutations = []
         self.fail_rollout = False
         self.corrupt_created_secret = False
+        self.identity = sync.JENKINS_IDENTITY.encode()
+        self.denied = None
+        self.before_write = None
 
-    def run(self, args, payload=None):
+    def run(self, args, operation, target, *, payload=None, timeout=60):
         self.calls.append((args, payload))
         if args[0] == "gcloud":
             name = args[args.index("--secret") + 1]
             if name not in self.secret_versions:
-                raise sync.SafeError("inaccessible")
+                raise sync.CommandError(operation, target, "Not found", 1)
             return self.secret_versions[name]
         args = args[3:]
+        if args[:2] == ["auth", "whoami"]:
+            return self.identity
+        if args[:2] == ["auth", "can-i"]:
+            if tuple(args[2:]) == self.denied:
+                raise sync.CommandError(operation, target, "Forbidden", 1)
+            return b"yes\n"
         if args[0] == "get":
             value = self.resources.get((args[1], args[2]))
             return json.dumps(value).encode() if value else b""
         if args[0] == "rollout":
             if self.fail_rollout:
-                raise sync.SafeError("timeout")
-            return b"success"
+                raise sync.CommandError(operation, target, "Timeout", 1)
+            name = args[2].split("/")[1]
+            return f'deployment "{name}" successfully rolled out\n'.encode()
         self.mutations.append((args, payload))
         body = json.loads(payload)
+        if self.before_write is not None:
+            self.before_write(args, body, operation, target)
         if args[0] == "create":
             body["metadata"]["resourceVersion"] = "1"
             self.resources[("secret", body["metadata"]["name"])] = body
@@ -60,7 +74,8 @@ class FakeClient(sync.Client):
                 body["data"] = {}
         elif args[0] == "patch":
             obj = self.resources[(args[1], args[2])]
-            assert body[0]["value"] == obj["metadata"]["resourceVersion"]
+            assert body[0] == {"op": "replace", "path": "/metadata/resourceVersion",
+                               "value": obj["metadata"]["resourceVersion"]}
             if body[1]["path"] == "/data":
                 obj["data"] = body[1]["value"]
             else:
@@ -108,7 +123,7 @@ class EnvironmentTests(unittest.TestCase):
     def test_all_validation_and_resolution_precedes_mutations(self):
         self.config({"A": "value"})
         self.config({"B": {"secretManager": {"secret": "missing", "version": "latest"}}}, "catalog")
-        with self.assertRaisesRegex(sync.SafeError, "Cannot resolve"):
+        with self.assertRaisesRegex(sync.SafeError, "Secret Manager access missing/versions/latest for B.*Not found"):
             self.execute(services=("auth", "catalog"))
         self.assertEqual(self.client.mutations, [])
         self.assertFalse(any(args[0] == "kubectl" for args, _ in self.client.calls))
@@ -262,6 +277,212 @@ class EnvironmentTests(unittest.TestCase):
         self.assertEqual(len(self.client.mutations) - count, 2)
         self.execute()
         self.assertEqual(len(self.client.mutations) - count, 2)
+
+    def test_preflight_checks_all_services_without_impersonation(self):
+        self.execute(mode="preflight", services=sync.SERVICES)
+        commands = [args[3:] for args, _ in self.client.calls]
+        self.assertEqual(commands[0][:2], ["auth", "whoami"])
+        self.assertEqual(commands[1:], [
+            ["auth", "can-i", "create", "secrets"],
+            *(["auth", "can-i", verb, f"{kind}/humming-{service}-{suffix}"]
+              for service in sync.SERVICES
+              for kind, suffix, verbs in (("secrets", "env", ("get", "patch")),
+                                          ("deployments.apps", "service", ("get", "patch", "list", "watch")))
+              for verb in verbs),
+        ])
+        self.assertIn(sync.JENKINS_IDENTITY, self.output.getvalue())
+        self.assertEqual(self.client.mutations, [])
+
+    def test_identity_mismatch_rejects_untrusted_username_before_permission_checks(self):
+        self.client.identity = b"credential-like-untrusted-username"
+        with self.assertRaisesRegex(sync.SafeError, f"identity mismatch.*{sync.JENKINS_IDENTITY}") as caught:
+            self.execute(mode="preflight")
+        self.assertNotIn(self.client.identity.decode(), str(caught.exception))
+        self.assertEqual(len(self.client.calls), 1)
+
+    def test_permission_denial_for_any_selected_service_prevents_all_writes(self):
+        self.config({"A": "value"})
+        self.config({"B": "value"}, "library")
+        for verb, resource in (("create", "secrets"), ("get", "secrets/humming-library-env"),
+                               ("patch", "secrets/humming-library-env"),
+                               *((verb, "deployments.apps/humming-library-service")
+                                 for verb in ("get", "patch", "list", "watch"))):
+            with self.subTest(verb=verb, resource=resource):
+                self.client.denied = (verb, resource)
+                with self.assertRaises(sync.CommandError) as caught:
+                    self.execute(services=("auth", "library"))
+                self.assertIn(f"{verb} {resource} in namespace humming-dev: Forbidden", str(caught.exception))
+                self.assertEqual(self.client.mutations, [])
+
+    def test_create_and_patch_failures_report_the_target_and_are_not_retried(self):
+        self.config({"A": "expected"})
+        for operation, resource, category in (("create", "secret/humming-auth-env", "Forbidden"),
+                                               ("patch", "secret/humming-auth-env", "Invalid resource"),
+                                               ("patch", "deployment/humming-auth-service", "Unauthorized")):
+            with self.subTest(operation=operation, resource=resource):
+                self.client = FakeClient()
+                self.client.resources[("deployment", "humming-auth-service")] = deployment()
+                if operation == "patch":
+                    value = "expected" if resource.startswith("deployment/") else "old"
+                    self.client.resources[("secret", "humming-auth-env")] = secret({"A": value})
+
+                def reject(args, body, operation_name, target):
+                    raise sync.CommandError(operation_name, target, category, 1)
+
+                self.client.before_write = reject
+                with self.assertRaises(sync.CommandError) as caught:
+                    self.execute()
+                self.assertEqual(str(caught.exception),
+                                 f"kubectl {operation} {resource} in namespace humming-dev: {category} (exit 1)")
+                self.assertEqual(len(self.client.mutations), 1)
+                self.assertNotIn("rollout verified", self.output.getvalue())
+
+    def test_conflicts_retry_from_current_versions_and_preserve_unrelated_changes(self):
+        self.config({"A": "expected"})
+        self.client.resources[("secret", "humming-auth-env")] = secret({"OBSOLETE": "old"})
+        attempted = set()
+
+        def conflict_once(args, body, operation, target):
+            resource = tuple(args[1:3])
+            if resource in attempted:
+                return
+            attempted.add(resource)
+            current = self.client.resources[resource]
+            current["metadata"]["resourceVersion"] = "2"
+            if args[1] == "secret":
+                current["metadata"]["labels"]["concurrent"] = "keep"
+            else:
+                template = current["spec"]["template"]
+                template["metadata"]["annotations"] = {"concurrent": "keep"}
+                template["spec"]["containers"][1]["image"] = "new-sidecar"
+            raise sync.CommandError(operation, target, "Resource version conflict", 1)
+
+        self.client.before_write = conflict_once
+        self.execute()
+        self.assertEqual([json.loads(payload)[0]["value"] for _, payload in self.client.mutations],
+                         ["1", "2", "1", "2"])
+        synced = self.client.resources[("secret", "humming-auth-env")]
+        self.assertEqual(sync.decode(synced), {"A": "expected"})
+        self.assertEqual(synced["metadata"]["labels"]["concurrent"], "keep")
+        template = self.client.resources[("deployment", "humming-auth-service")]["spec"]["template"]
+        self.assertEqual(template["metadata"]["annotations"]["concurrent"], "keep")
+        self.assertEqual(template["spec"]["containers"][1]["image"], "new-sidecar")
+
+    def test_rechecks_deployment_wiring_after_a_conflict(self):
+        self.config({"A": "expected"})
+        self.client.resources[("secret", "humming-auth-env")] = secret({"A": "expected"})
+
+        def change_wiring(args, body, operation, target):
+            current = self.client.resources[("deployment", "humming-auth-service")]
+            current["metadata"]["resourceVersion"] = "2"
+            current["spec"]["template"]["spec"]["containers"][0]["envFrom"] = []
+            raise sync.CommandError(operation, target, "Resource version conflict", 1)
+
+        self.client.before_write = change_wiring
+        with self.assertRaisesRegex(sync.SafeError, "initial migration incomplete"):
+            self.execute()
+        self.assertEqual(len(self.client.mutations), 1)
+
+    def test_deployment_conflicts_are_bounded(self):
+        self.config({"A": "expected"})
+        self.client.resources[("secret", "humming-auth-env")] = secret({"A": "expected"})
+
+        def always_conflict(args, body, operation, target):
+            raise sync.CommandError(operation, target, "Resource version conflict", 1)
+
+        self.client.before_write = always_conflict
+        with self.assertRaisesRegex(sync.SafeError, "Resource version conflict"):
+            self.execute()
+        self.assertEqual(len(self.client.mutations), 3)
+
+    def test_deployment_conflict_does_not_overwrite_a_competing_checksum(self):
+        self.config({"A": "expected"})
+        self.client.resources[("secret", "humming-auth-env")] = secret({"A": "expected"})
+
+        def change_checksum(args, body, operation, target):
+            current = self.client.resources[("deployment", "humming-auth-service")]
+            current["metadata"]["resourceVersion"] = "2"
+            current["spec"]["template"]["metadata"]["annotations"] = {sync.ANNOTATION: "competing"}
+            raise sync.CommandError(operation, target, "Resource version conflict", 1)
+
+        self.client.before_write = change_checksum
+        with self.assertRaisesRegex(sync.SafeError, "concurrent environment annotation change"):
+            self.execute()
+        self.assertEqual(len(self.client.mutations), 1)
+        current = self.client.resources[("deployment", "humming-auth-service")]
+        self.assertEqual(sync.environment_annotation(current), "competing")
+
+    def test_concurrent_secret_creation_only_accepts_identical_values(self):
+        self.config({"A": "expected"})
+        for value in ("expected", "concurrent"):
+            with self.subTest(value=value):
+                self.client = FakeClient()
+                self.client.resources[("deployment", "humming-auth-service")] = deployment()
+                competing = secret({"A": value})
+
+                def concurrent_create(args, body, operation, target):
+                    if args[0] == "create":
+                        self.client.resources[("secret", "humming-auth-env")] = competing
+                        raise sync.CommandError(operation, target, "Already exists", 1)
+
+                self.client.before_write = concurrent_create
+                if value == "expected":
+                    self.execute()
+                    self.assertIn("rollout verified", self.output.getvalue())
+                else:
+                    with self.assertRaisesRegex(sync.SafeError, "concurrent Secret change"):
+                        self.execute()
+                    self.assertEqual(len(self.client.mutations), 1)
+                self.assertEqual(sync.decode(competing), {"A": value})
+
+    def test_secret_data_changed_by_another_writer_is_never_overwritten_on_retry(self):
+        self.config({"A": "expected"})
+        self.client.resources[("secret", "humming-auth-env")] = secret({"A": "old"})
+
+        def change_secret(args, body, operation, target):
+            current = self.client.resources[("secret", "humming-auth-env")]
+            current["metadata"]["resourceVersion"] = "2"
+            current["data"] = sync.encode({"A": "competing"})
+            raise sync.CommandError(operation, target, "Resource version conflict", 1)
+
+        self.client.before_write = change_secret
+        with self.assertRaisesRegex(sync.SafeError, "concurrent Secret change"):
+            self.execute()
+        self.assertEqual(len(self.client.mutations), 1)
+        self.assertEqual(sync.decode(self.client.resources[("secret", "humming-auth-env")]), {"A": "competing"})
+
+
+class CommandDiagnosticTests(unittest.TestCase):
+    def test_recognized_failures_emit_only_sanitized_fields(self):
+        payload = b"database-url jwt-key api-key bearer-token base64-data"
+        for stderr, category in (
+            (b"Error from server (Forbidden):", "Forbidden"),
+            (b"error: You must be logged in to the server (Unauthorized)", "Unauthorized"),
+            (b"Error from server (NotFound):", "Not found"),
+            (b"Error from server (AlreadyExists):", "Already exists"),
+            (b"Error from server (Conflict):", "Resource version conflict"),
+            (b"The request is invalid: the server rejected our request due to an error in our request", "Invalid resource"),
+            (b"Error from server (Invalid):", "Invalid resource"),
+            (b"Unable to connect to the server: dial tcp: connection refused", "API connectivity failure"),
+            (b"error: timed out waiting for the condition", "Timeout"),
+            (b"unknown admission error", "Unknown error"),
+        ):
+            with self.subTest(category=category), patch.object(sync.subprocess, "run", return_value=
+                    subprocess.CompletedProcess([], 7, payload, stderr + b"\n" + payload)):
+                with self.assertRaises(sync.CommandError) as caught:
+                    sync.Client().kubectl("patch", "secret/humming-auth-env", "patch", payload=payload)
+                self.assertEqual(str(caught.exception),
+                                 f"kubectl patch secret/humming-auth-env in namespace humming-dev: {category} (exit 7)")
+
+    def test_permission_denial_and_subprocess_timeout_do_not_leak_output(self):
+        with patch.object(sync.subprocess, "run", return_value=
+                subprocess.CompletedProcess([], 1, b"no - credential", b"token")):
+            with self.assertRaisesRegex(sync.SafeError, r"^kubectl auth can-i watch deployments.apps/humming-auth-service in namespace humming-dev: Forbidden \(exit 1\)$"):
+                sync.Client().require_permission("watch", "deployments.apps/humming-auth-service")
+        with patch.object(sync.subprocess, "run", side_effect=
+                subprocess.TimeoutExpired(["kubectl"], 60, output=b"credential", stderr=b"token")):
+            with self.assertRaisesRegex(sync.SafeError, r"^kubectl get secret/humming-auth-env in namespace humming-dev: Timeout \(exit unavailable\)$"):
+                sync.Client().get("secret", "humming-auth-env")
 
 
 if __name__ == "__main__":
